@@ -238,13 +238,10 @@ fn desktop() -> Option<String> {
 
 fn root_fs(mounts: &str) -> Option<String> {
     // The last entry for / wins: later mounts sit on top of earlier ones.
-    mounts
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace().skip(1);
-            (fields.next()? == "/").then(|| fields.next().map(str::to_string))?
-        })
-        .last()
+    mounts.lines().rev().find_map(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        (fields.next()? == "/").then(|| fields.next().map(str::to_string))?
+    })
 }
 
 fn read_trimmed(path: &str) -> Option<String> {
@@ -290,8 +287,10 @@ mod tests {
         fs::write(dir.join("plain"), "").unwrap();
         fs::set_permissions(dir.join("plain"), fs::Permissions::from_mode(0o644)).unwrap();
 
-        let (installed, missing) =
-            split_by_presence(&["subdir", "runs", "plain", "absent"], &[dir.clone()]);
+        let (installed, missing) = split_by_presence(
+            &["subdir", "runs", "plain", "absent"],
+            std::slice::from_ref(&dir),
+        );
         fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(installed, ["runs"]);

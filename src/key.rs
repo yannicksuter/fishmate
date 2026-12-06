@@ -1,7 +1,12 @@
 use std::env;
-use std::io::{self, BufRead, IsTerminal};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, IsTerminal, Write};
 
 use anyhow::{Context, Result, bail};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+};
+use crossterm::{execute, terminal};
 
 const SERVICE: &str = "fishmate";
 const ACCOUNT: &str = "anthropic-api-key";
@@ -21,7 +26,7 @@ pub fn get() -> Result<Option<String>> {
 
 pub fn set() -> Result<()> {
     let input = if io::stdin().is_terminal() {
-        rpassword::prompt_password("Anthropic API key (input is hidden): ")?
+        read_masked("Anthropic API key: ")?
     } else {
         // Lets a password manager pipe the key in: pass show anthropic | fishmate key set
         let mut line = String::new();
@@ -65,6 +70,75 @@ fn from_env() -> Option<String> {
 fn warn_if_env_overrides() {
     if from_env().is_some() {
         println!("Note: {ENV_VAR} is set in this shell, and it wins over the keyring.");
+    }
+}
+
+/// Long enough to see that something arrived, short enough not to wrap.
+const MAX_STARS: usize = 32;
+
+/// Reads the key on the terminal, showing stars and a character count
+/// instead of the key, so a paste visibly lands.
+fn read_masked(prompt: &str) -> Result<String> {
+    let mut term = RawTerminal::open()?;
+    let mut input = String::new();
+    loop {
+        let count = input.chars().count();
+        let stars = "*".repeat(count.min(MAX_STARS));
+        let note = match count {
+            0 => String::new(),
+            1 => " (1 character)".to_string(),
+            n => format!(" ({n} characters)"),
+        };
+        write!(term.tty, "\r\x1b[2K{prompt}{stars}{note}")?;
+        term.tty.flush()?;
+
+        match event::read()? {
+            Event::Paste(text) => input.push_str(&text),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::Enter => break,
+                    KeyCode::Esc => bail!("cancelled, nothing stored"),
+                    KeyCode::Char('c' | 'd') if ctrl => bail!("cancelled, nothing stored"),
+                    KeyCode::Char('u') if ctrl => input.clear(),
+                    KeyCode::Backspace => {
+                        input.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl => input.push(c),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(input)
+}
+
+/// Raw mode and bracketed paste for as long as it lives; both are switched
+/// off again on drop, including when reading fails or is cancelled.
+struct RawTerminal {
+    tty: File,
+}
+
+impl RawTerminal {
+    fn open() -> Result<RawTerminal> {
+        let tty = OpenOptions::new()
+            .write(true)
+            .open("/dev/tty")
+            .context("can't open the terminal")?;
+        terminal::enable_raw_mode().context("can't switch the terminal to raw mode")?;
+        let mut term = RawTerminal { tty };
+        // With bracketed paste a paste arrives as one event, line breaks included.
+        execute!(term.tty, EnableBracketedPaste)?;
+        Ok(term)
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        let _ = execute!(self.tty, DisableBracketedPaste);
+        let _ = write!(self.tty, "\r\n");
+        let _ = terminal::disable_raw_mode();
     }
 }
 
