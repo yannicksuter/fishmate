@@ -3,6 +3,7 @@ mod ask;
 mod config;
 mod context;
 mod dirs;
+mod init;
 mod key;
 mod profile;
 mod prompt;
@@ -10,11 +11,12 @@ mod redact;
 mod render;
 mod sse;
 mod style;
+mod tty;
 
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
 use crate::context::Context;
 
@@ -46,15 +48,29 @@ enum Command {
         #[arg(short, long)]
         verbose: bool,
 
+        /// Draw on the terminal and print only the command (used by the fish binding)
+        #[arg(long, hide = true)]
+        hand_back: bool,
+
         /// The question, quoted or not
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         question: Vec<String>,
+    },
+    /// Print the shell integration: add `fishmate init fish | source` to config.fish
+    Init {
+        #[arg(value_enum)]
+        shell: Shell,
     },
     /// Manage the Anthropic API key in the system keyring
     Key {
         #[command(subcommand)]
         action: KeyAction,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Shell {
+    Fish,
 }
 
 #[derive(Subcommand)]
@@ -69,6 +85,7 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) if is_broken_pipe(&err) => ExitCode::FAILURE,
+        Err(err) if err.is::<ask::Cancelled>() => ExitCode::from(130),
         Err(err) => {
             eprintln!("fishmate: {err:#}");
             ExitCode::FAILURE
@@ -93,6 +110,7 @@ fn run(cli: Cli) -> Result<()> {
             last_command,
             last_status,
             verbose,
+            hand_back,
             question,
         }) => ask::run(ask::Args {
             question: question.join(" "),
@@ -100,7 +118,15 @@ fn run(cli: Cli) -> Result<()> {
             last_status,
             verbose,
             show_context: cli.context,
+            hand_back,
         }),
+        Some(Command::Init { .. }) if cli.context => {
+            bail!("--context doesn't apply to init")
+        }
+        Some(Command::Init { shell: Shell::Fish }) => {
+            print!("{}", init::fish(config::load()?.trigger));
+            Ok(())
+        }
         Some(Command::Key { .. }) if cli.context => {
             bail!("--context doesn't apply to key commands")
         }

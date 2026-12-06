@@ -4,10 +4,7 @@
 //! `$ command`, `! warning`, `part :: explanation`, and plain prose.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -87,6 +84,8 @@ pub struct Frame<W: Write> {
     opened: bool,
     started: bool,
     blank_pending: bool,
+    /// A status line (the spinner) is on screen and must go before anything else.
+    status_shown: bool,
     rows: Vec<(String, String)>,
 }
 
@@ -99,13 +98,41 @@ impl<W: Write> Frame<W> {
             opened: false,
             started: false,
             blank_pending: false,
+            status_shown: false,
             rows: Vec::new(),
         }
+    }
+
+    pub fn style(&self) -> Style {
+        self.style
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.opened
+    }
+
+    /// Shows a one-line status, like the spinner, until the frame opens.
+    pub fn status(&mut self, text: &str) -> io::Result<()> {
+        if self.opened {
+            return Ok(());
+        }
+        write!(self.out, "\r\x1b[2K{text}")?;
+        self.status_shown = true;
+        self.out.flush()
+    }
+
+    fn clear_status(&mut self) -> io::Result<()> {
+        if self.status_shown {
+            write!(self.out, "\r\x1b[2K")?;
+            self.status_shown = false;
+        }
+        Ok(())
     }
 
     /// The frame opens with the first line written, so an error before any
     /// answer leaves nothing half-drawn behind.
     fn open(&mut self) -> io::Result<()> {
+        self.clear_status()?;
         self.opened = true;
         let title = "╭─ fishmate ";
         let rule = "─".repeat(self.width.saturating_sub(title.chars().count()));
@@ -158,7 +185,8 @@ impl<W: Write> Frame<W> {
     pub fn close(&mut self, footer: Option<&str>) -> io::Result<()> {
         self.flush_rows()?;
         if !self.opened {
-            return Ok(());
+            self.clear_status()?;
+            return self.out.flush();
         }
         let left = match footer {
             Some(text) => format!("╰─ {text} "),
@@ -344,46 +372,41 @@ fn group(line: &[(char, Span)]) -> Vec<(Span, String)> {
     groups
 }
 
-/// An animated "thinking" line shown until the first text arrives.
-pub struct Spinner {
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+/// The command to hand back: the first `$ ` line, together with any `$ `
+/// lines right after it (a multi-line command). With `complete` false (the
+/// answer was cut off) a command that runs to the very end may be cut off
+/// too, so there is none.
+pub fn command(lines: &[String], complete: bool) -> Option<String> {
+    let start = lines.iter().position(|l| l.starts_with("$ "))?;
+    let run: Vec<&str> = lines[start..]
+        .iter()
+        .map_while(|l| l.strip_prefix("$ "))
+        .map(str::trim_end)
+        .collect();
+    if !complete && start + run.len() == lines.len() {
+        return None;
+    }
+    // fish indents continuation lines on screen by itself; indentation kept in
+    // the buffer would come on top of that.
+    let command = run
+        .iter()
+        .enumerate()
+        .map(|(i, line)| if i == 0 { line } else { line.trim_start() })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Asked not to, the model still sometimes wraps the command in backticks.
+    let command = match command.strip_prefix('`').and_then(|c| c.strip_suffix('`')) {
+        Some(inner) if !inner.contains('`') => inner.to_string(),
+        _ => command,
+    };
+    (!command.trim().is_empty()).then_some(command)
 }
 
-impl Spinner {
-    pub fn start(mut out: impl Write + Send + 'static, style: Style) -> Spinner {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-            for frame in FRAMES.iter().cycle() {
-                if flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let line = format!("\r{} {}", style.accent(frame), style.dim("thinking"));
-                let _ = out.write_all(line.as_bytes()).and_then(|_| out.flush());
-                thread::sleep(Duration::from_millis(80));
-            }
-            let _ = out.write_all(b"\r\x1b[2K").and_then(|_| out.flush());
-        });
-        Spinner {
-            stop,
-            handle: Some(handle),
-        }
-    }
-
-    pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for Spinner {
-    fn drop(&mut self) {
-        self.stop();
-    }
+/// Where the first `<placeholder>` starts, counted in characters, the way
+/// `commandline --cursor` counts.
+pub fn first_placeholder(command: &str) -> Option<usize> {
+    let found = PLACEHOLDER.find(command)?;
+    Some(command[..found.start()].chars().count())
 }
 
 #[cfg(test)]
@@ -468,6 +491,38 @@ mod tests {
             .map(|line| line.iter().map(|&(c, _)| c).collect())
             .collect();
         assert_eq!(lines, ["abcd", "efgh", "ijk"]);
+    }
+
+    #[test]
+    fn finds_the_command_to_hand_back() {
+        let lines = |text: &str| text.lines().map(String::from).collect::<Vec<_>>();
+        let answer =
+            lines("Here:\n$ function mkcd\n$     mkdir -p $argv; and cd $argv\n$ end\n\n$ later");
+        assert_eq!(
+            command(&answer, true).as_deref(),
+            Some("function mkcd\nmkdir -p $argv; and cd $argv\nend")
+        );
+        assert_eq!(
+            command(&lines("$ `ls -la`"), true).as_deref(),
+            Some("ls -la")
+        );
+        assert_eq!(command(&lines("no command here"), true), None);
+        // Cut off: the last line may be half a command.
+        assert_eq!(command(&lines("$ rm -rf ~/Down"), false), None);
+        assert_eq!(
+            command(&lines("$ ls\n\nls :: list"), false).as_deref(),
+            Some("ls")
+        );
+    }
+
+    #[test]
+    fn finds_the_first_placeholder() {
+        assert_eq!(
+            first_placeholder("sudo dd if=<file.iso> of=<device>"),
+            Some(11)
+        );
+        assert_eq!(first_placeholder("echo größe > <file>"), Some(13));
+        assert_eq!(first_placeholder("sort <in.txt >out.txt"), None);
     }
 
     #[test]
