@@ -1,0 +1,8 @@
+[package]
+name = "fishmate"
+version = "0.1.0"
+edition = "2024"
+description = "A shell coach for fish: ask how to do something, learn the command"
+license = "MIT"
+
+[dependencies]
