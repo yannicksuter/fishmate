@@ -6,3 +6,11 @@ description = "A shell coach for fish: ask how to do something, learn the comman
 license = "MIT"
 
 [dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+keyring = "4"
+regex = "1.13.2"
+rpassword = "7.5.5"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
